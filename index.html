@@ -1861,7 +1861,9 @@ let soloActive=localStorage.getItem('sw_solo_active')==='1';
 let soloScore=Number(localStorage.getItem('sw_solo_score')||0);
 let soloCompleted=Number(localStorage.getItem('sw_solo_completed')||0);
 let soloHand=[];
-const SOLO_CARD_IDS=['B01','B02','B03','B04','B05','B06','B07','B08','B09','B10','B11','B12','F01','F02','F03','F04','F05','F06','F07','F08','F09','F10','F11','F12','F13','F14','F15','F16','F17','F18','S01','S02','S03','S04','S05','S06','S07','S08','S09','S10','S11','S12','S13','S14','W01','W02','W04','W05','W06'];
+// Core photographic challenges are automatically eligible for Solo, including future Skill cards.
+// Multiplayer-only action, wild and regional-pack cards stay excluded.
+const SOLO_CHALLENGE_FAMILIES=['Behaviour','Feather','Shutter','Wedge-tail','Skill'];
 
 function saveSolo(){
  localStorage.setItem('sw_solo_active',soloActive?'1':'0');
@@ -1881,7 +1883,7 @@ function renderSoloState(){
  if($('soloStatus'))$('soloStatus').textContent=soloHand.length?`${soloHand.length} cards ready. Choose a challenge when you see the shot.`:'Loading your Solo hand…';
 }
 async function loadSoloDeck(){
- const r=await sb.from('cards').select('*').eq('active',true).in('id',SOLO_CARD_IDS);
+ const r=await sb.from('cards').select('*').eq('active',true).eq('card_type','challenge').in('family',SOLO_CHALLENGE_FAMILIES);
  if(r.error){toast(r.error.message);return [];}
  return r.data||[];
 }
