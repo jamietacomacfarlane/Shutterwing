@@ -4538,10 +4538,10 @@ function subscribe(){
 }
 let su=localStorage.getItem('swurl'),sk=localStorage.getItem('swkey');if(su)$('url').value=su;if(sk){$('key').value=sk;connect()}
 
-/* Read only camera settings from JPEG EXIF in the original file, before any image processing.
-   Deliberately ignore GPS and all identifying metadata. Unavailable values remain unknown. */
+/* Read camera settings from the original JPEG before any image processing.
+   We ignore GPS and identifying EXIF fields. Missing or invalid values stay unknown. */
 function readShutterwingJpegExif(buffer){
- const view=new DataView(buffer); const n=view.byteLength;
+ const view=new DataView(buffer);const n=view.byteLength;
  const u16=(p,le=false)=>{if(p<0||p+2>n)throw Error('EXIF bounds');return view.getUint16(p,le)};
  const u32=(p,le=false)=>{if(p<0||p+4>n)throw Error('EXIF bounds');return view.getUint32(p,le)};
  if(n<4||u16(0)!==0xffd8)return null;
@@ -4553,30 +4553,65 @@ function readShutterwingJpegExif(buffer){
    if(marker===0x00||marker===0xff){pos++;continue;}
    const length=u16(pos+2);if(length<2||pos+2+length>n)break;
    if(marker===0xe1&&length>=8&&u32(pos+4)===0x45786966&&u16(pos+8)===0){
-     const base=pos+10; if(base+8>n)break;
-     const order=u16(base);const le=order===0x4949;if(!le&&order!==0x4d4d)break;
+     const base=pos+10,end=pos+2+length;
+     if(base+8>end)break;
+     const order=u16(base),le=order===0x4949;if(!le&&order!==0x4d4d)break;
      if(u16(base+2,le)!==42)break;
+     const wanted=new Set([0x8769,0x829a,0x829d,0x8827,0x920a,0x9201,0x9202]);
      function ifd(offset){
-       const p=base+offset; if(p<base||p+2>n)return {};
-       const count=u16(p,le);if(count>500||p+2+count*12>n)return {};
+       const p=base+offset;if(p<base||p+2>end)return {};
+       const count=u16(p,le);if(count>500||p+2+count*12+4>end)return {};
        const tags={};
        for(let i=0;i<count;i++){
          const e=p+2+i*12,tag=u16(e,le),type=u16(e+2,le),qty=u32(e+4,le);
-         if(![0x8769,0x829a,0x829d,0x8827,0x920a].includes(tag)||qty!==1)continue;
-         const valueSize=type===3?2:type===4?4:type===5?8:0;if(!valueSize)continue;
+         if(!wanted.has(tag)||qty!==1)continue;
+         const valueSize=type===3?2:(type===4||type===9)?4:(type===5||type===10)?8:0;
+         if(!valueSize)continue;
          const v=valueSize<=4?e+8:base+u32(e+8,le);
-         if(v<base||v+valueSize>n)continue;
-         const number=type===3?u16(v,le):type===4?u32(v,le):u32(v,le)/u32(v+4,le);
+         if(v<base||v+valueSize>end)continue;
+         let number;
+         if(type===3)number=u16(v,le);
+         else if(type===4)number=u32(v,le);
+         else if(type===9)number=view.getInt32(v,le);
+         else{
+           const numerator=type===10?view.getInt32(v,le):u32(v,le);
+           const denominator=type===10?view.getInt32(v+4,le):u32(v+4,le);
+           if(!denominator)continue;
+           number=numerator/denominator;
+         }
          if(Number.isFinite(number))tags[tag]=number;
        }
        return tags;
      }
      const root=ifd(u32(base+4,le)),ex=root[0x8769]?ifd(root[0x8769]):{};
-     return {iso:ex[0x8827]??root[0x8827],aperture:ex[0x829d]??root[0x829d],shutter:ex[0x829a]??root[0x829a],focalLength:ex[0x920a]??root[0x920a]};
+     return {
+       iso:ex[0x8827]??root[0x8827],
+       aperture:ex[0x829d]??root[0x829d],
+       apexAperture:ex[0x9202]??root[0x9202],
+       shutter:ex[0x829a]??root[0x829a],
+       apexShutter:ex[0x9201]??root[0x9201],
+       focalLength:ex[0x920a]??root[0x920a]
+     };
    }
    pos+=2+length;
  }
  return null;
+}
+/* Never turn missing, zero or nonsensical EXIF values into plausible camera settings. */
+function formatShutterwingCameraSettings(meta){
+ const valid=(v,min,max)=>typeof v==='number'&&Number.isFinite(v)&&v>=min&&v<=max;
+ if(!meta)return [['ISO','Unavailable'],['Aperture','Unavailable'],['Shutter speed','Unavailable'],['Focal length','Unavailable']];
+ let aperture=meta.aperture;
+ if(!valid(aperture,0.7,128)&&valid(meta.apexAperture,-4,14))aperture=Math.pow(2,meta.apexAperture/2);
+ let shutter=meta.shutter;
+ if(!valid(shutter,1/32000,3600)&&valid(meta.apexShutter,-12,25))shutter=Math.pow(2,-meta.apexShutter);
+ const fmt=(v)=>Number(v.toFixed(1)).toString();
+ return [
+   ['ISO',valid(meta.iso,25,1600000)?String(Math.round(meta.iso)):'Unavailable'],
+   ['Aperture',valid(aperture,0.7,128)?`f/${fmt(aperture)}`:'Unavailable'],
+   ['Shutter speed',valid(shutter,1/32000,3600)?(shutter<1?`1/${Math.round(1/shutter)} s`:`${Number(shutter.toFixed(2))} s`):'Unavailable'],
+   ['Focal length',valid(meta.focalLength,1,3000)?`${fmt(meta.focalLength)} mm`:'Unavailable']
+ ];
 }
 async function showSoloCameraSettings(file){
  const el=$('soloExifInfo');if(!el)return;
@@ -4584,22 +4619,17 @@ async function showSoloCameraSettings(file){
  let metadata=null;
  try{if(/jpe?g/i.test(file.type)||/\.jpe?g$/i.test(file.name))metadata=readShutterwingJpegExif(await file.arrayBuffer());}catch(e){console.warn('Camera EXIF unavailable:',e);}
  if(soloPhotoData!==file)return; // Ignore results from a replaced photo.
- const fields=[];
- const add=(name,val)=>{if(val!==undefined&&val!==null&&String(val).length>0)fields.push([name,val]);};
- if(metadata){
-   add('ISO',metadata.iso?String(Math.round(metadata.iso)):null);
-   add('Aperture',metadata.aperture?`f/${Number(metadata.aperture.toFixed(1))}`:null);
-   const t=metadata.shutter;
-   add('Shutter speed',t?(t<1?`1/${Math.round(1/t)} s`:`${Number(t.toFixed(2))} s`):null);
-   add('Focal length',metadata.focalLength?`${Number(metadata.focalLength.toFixed(1))} mm`:null);
- }
  el.replaceChildren();
  const heading=document.createElement('div');heading.className='exifheading';heading.textContent='Camera settings';el.append(heading);
- if(!fields.length){const p=document.createElement('div');p.className='exifnote';p.textContent='Camera settings unavailable in this file. You can still self-check the challenge.';el.append(p);return;}
  const grid=document.createElement('div');grid.className='exifgrid';
+ const fields=formatShutterwingCameraSettings(metadata);
  fields.forEach(([name,val])=>{const d=document.createElement('div');d.className='exifitem';const label=document.createElement('span');label.textContent=name;d.append(label,document.createTextNode(val));grid.append(d);});
  el.append(grid);
- const note=document.createElement('div');note.className='exifnote';note.textContent='Read locally from this photo. Camera settings help verify technique; the photo must still meet the visible challenge.';el.append(note);
+ const missing=fields.filter(([,val])=>val==='Unavailable').length;
+ const note=document.createElement('div');note.className='exifnote';
+ note.textContent=missing===4?'No usable camera settings found in this file. A converted or edited photo may lose EXIF data.':missing>0?'Some camera settings are missing or invalid in this file; no values have been invented.':'Settings read from this photo.';
+ note.textContent+=' These settings are informational, not automatic proof that the challenge was met.';
+ el.append(note);
 }
 
 let soloPreviewURL=null;
