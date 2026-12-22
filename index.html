@@ -504,6 +504,14 @@ body.solo-hunt #soloBanner{display:block!important}
 #soloPhotoInput{width:100%;margin:8px 0 10px}
 #soloPhotoPreview{width:100%;max-height:48vh;object-fit:contain;border-radius:14px;background:#050805;margin-top:8px}
 #soloConfirmClaim:disabled{opacity:.4}
+/* Photo settings panel: details are read locally from the original photo; never send location metadata. */
+#soloExifInfo{display:none;margin:12px 0 8px;padding:12px;border:1px solid #4a6540;border-radius:12px;background:#19281d}
+#soloExifInfo .exifheading{color:#c7ef72;font-size:12px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;margin-bottom:8px}
+#soloExifInfo .exifgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+#soloExifInfo .exifitem{padding:8px;background:#111b15;border-radius:8px;font-size:14px}
+#soloExifInfo .exifitem span{display:block;color:#a0ac9f;font-size:11px;margin-bottom:3px}
+#soloExifInfo .exifnote{font-size:12px;color:#b1bcaa;margin-top:9px}
+
 
 /* RC7 SOLO 1.3 — dedicated Solo Hunt screen */
 body.solo-hunt #play #gamepanel,
@@ -1613,6 +1621,7 @@ body.lobby-active #hostpanel #lobbydecknote{
   <div id="soloClaimChallenge"></div><div id="soloClaimWP" class="solo-claim-wp">0 WP</div>
   <input id="soloPhotoInput" type="file" accept="image/*">
   <img id="soloPhotoPreview" alt="Solo claim preview" style="display:none">
+  <div id="soloExifInfo" role="status" aria-live="polite"></div>
   <div class="small" style="margin-top:10px">Check that your photo genuinely meets the challenge. Solo mode uses self-verification.</div>
   <button id="soloConfirmClaim" type="button" class="btn" disabled>CLAIM IT</button>
   <button id="soloRetryPhoto" type="button" class="btn alt">RETRY PHOTO</button>
@@ -1920,6 +1929,7 @@ function openSoloClaim(id){
  $('soloClaimChallenge').textContent=c.challenge_text||'';
  $('soloClaimWP').textContent=`${Number(c.wing_points||0)} WP`;
  $('soloPhotoInput').value='';$('soloPhotoPreview').src='';$('soloPhotoPreview').style.display='none';
+ $('soloExifInfo').style.display='none';$('soloExifInfo').replaceChildren();
  $('soloConfirmClaim').disabled=true;$('soloClaimModal').style.display='flex';
 }
 function closeSoloClaim(){
@@ -1930,6 +1940,7 @@ function closeSoloClaim(){
  }
  if($('soloPhotoInput'))$('soloPhotoInput').value='';
  if($('soloPhotoPreview')){$('soloPhotoPreview').src='';$('soloPhotoPreview').style.display='none';}
+ if($('soloExifInfo')){$('soloExifInfo').style.display='none';$('soloExifInfo').replaceChildren();}
  if($('soloConfirmClaim')){$('soloConfirmClaim').textContent='CLAIM IT';$('soloConfirmClaim').disabled=true;}
  soloClaimCard=null;
  soloPhotoData=null;
@@ -4527,6 +4538,70 @@ function subscribe(){
 }
 let su=localStorage.getItem('swurl'),sk=localStorage.getItem('swkey');if(su)$('url').value=su;if(sk){$('key').value=sk;connect()}
 
+/* Read only camera settings from JPEG EXIF in the original file, before any image processing.
+   Deliberately ignore GPS and all identifying metadata. Unavailable values remain unknown. */
+function readShutterwingJpegExif(buffer){
+ const view=new DataView(buffer); const n=view.byteLength;
+ const u16=(p,le=false)=>{if(p<0||p+2>n)throw Error('EXIF bounds');return view.getUint16(p,le)};
+ const u32=(p,le=false)=>{if(p<0||p+4>n)throw Error('EXIF bounds');return view.getUint32(p,le)};
+ if(n<4||u16(0)!==0xffd8)return null;
+ let pos=2;
+ while(pos+4<=n){
+   if(view.getUint8(pos)!==0xff)break;
+   const marker=view.getUint8(pos+1);
+   if(marker===0xda||marker===0xd9)break;
+   if(marker===0x00||marker===0xff){pos++;continue;}
+   const length=u16(pos+2);if(length<2||pos+2+length>n)break;
+   if(marker===0xe1&&length>=8&&u32(pos+4)===0x45786966&&u16(pos+8)===0){
+     const base=pos+10; if(base+8>n)break;
+     const order=u16(base);const le=order===0x4949;if(!le&&order!==0x4d4d)break;
+     if(u16(base+2,le)!==42)break;
+     function ifd(offset){
+       const p=base+offset; if(p<base||p+2>n)return {};
+       const count=u16(p,le);if(count>500||p+2+count*12>n)return {};
+       const tags={};
+       for(let i=0;i<count;i++){
+         const e=p+2+i*12,tag=u16(e,le),type=u16(e+2,le),qty=u32(e+4,le);
+         if(![0x8769,0x829a,0x829d,0x8827,0x920a].includes(tag)||qty!==1)continue;
+         const valueSize=type===3?2:type===4?4:type===5?8:0;if(!valueSize)continue;
+         const v=valueSize<=4?e+8:base+u32(e+8,le);
+         if(v<base||v+valueSize>n)continue;
+         const number=type===3?u16(v,le):type===4?u32(v,le):u32(v,le)/u32(v+4,le);
+         if(Number.isFinite(number))tags[tag]=number;
+       }
+       return tags;
+     }
+     const root=ifd(u32(base+4,le)),ex=root[0x8769]?ifd(root[0x8769]):{};
+     return {iso:ex[0x8827]??root[0x8827],aperture:ex[0x829d]??root[0x829d],shutter:ex[0x829a]??root[0x829a],focalLength:ex[0x920a]??root[0x920a]};
+   }
+   pos+=2+length;
+ }
+ return null;
+}
+async function showSoloCameraSettings(file){
+ const el=$('soloExifInfo');if(!el)return;
+ el.style.display='block';el.textContent='Checking camera settings…';
+ let metadata=null;
+ try{if(/jpe?g/i.test(file.type)||/\.jpe?g$/i.test(file.name))metadata=readShutterwingJpegExif(await file.arrayBuffer());}catch(e){console.warn('Camera EXIF unavailable:',e);}
+ if(soloPhotoData!==file)return; // Ignore results from a replaced photo.
+ const fields=[];
+ const add=(name,val)=>{if(val!==undefined&&val!==null&&String(val).length>0)fields.push([name,val]);};
+ if(metadata){
+   add('ISO',metadata.iso?String(Math.round(metadata.iso)):null);
+   add('Aperture',metadata.aperture?`f/${Number(metadata.aperture.toFixed(1))}`:null);
+   const t=metadata.shutter;
+   add('Shutter speed',t?(t<1?`1/${Math.round(1/t)} s`:`${Number(t.toFixed(2))} s`):null);
+   add('Focal length',metadata.focalLength?`${Number(metadata.focalLength.toFixed(1))} mm`:null);
+ }
+ el.replaceChildren();
+ const heading=document.createElement('div');heading.className='exifheading';heading.textContent='Camera settings';el.append(heading);
+ if(!fields.length){const p=document.createElement('div');p.className='exifnote';p.textContent='Camera settings unavailable in this file. You can still self-check the challenge.';el.append(p);return;}
+ const grid=document.createElement('div');grid.className='exifgrid';
+ fields.forEach(([name,val])=>{const d=document.createElement('div');d.className='exifitem';const label=document.createElement('span');label.textContent=name;d.append(label,document.createTextNode(val));grid.append(d);});
+ el.append(grid);
+ const note=document.createElement('div');note.className='exifnote';note.textContent='Read locally from this photo. Camera settings help verify technique; the photo must still meet the visible challenge.';el.append(note);
+}
+
 let soloPreviewURL=null;
 $('soloPhotoInput').onchange=e=>{
  const f=e.target.files?.[0]||null;
@@ -4542,6 +4617,7 @@ $('soloPhotoInput').onchange=e=>{
  $('soloPhotoPreview').src=soloPreviewURL;
  $('soloPhotoPreview').style.display='block';
  $('soloConfirmClaim').disabled=false;
+ showSoloCameraSettings(f);
 };
 $('soloRetryPhoto').onclick=()=>{
  if(soloPreviewURL){URL.revokeObjectURL(soloPreviewURL);soloPreviewURL=null;}
@@ -4550,6 +4626,7 @@ $('soloRetryPhoto').onclick=()=>{
  $('soloPhotoPreview').src='';
  $('soloPhotoPreview').style.display='none';
  $('soloConfirmClaim').disabled=true;
+ $('soloExifInfo').style.display='none';$('soloExifInfo').replaceChildren();
  $('soloPhotoInput').click();
 };
 $('soloCancelClaim').onclick=closeSoloClaim;
